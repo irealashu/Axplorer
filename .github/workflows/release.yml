@@ -60,7 +60,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           dotnet publish src/Axplorer.App/Axplorer.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:Version=$ver -o dist/Axplorer-win-x64
           Compress-Archive -Path dist/Axplorer-win-x64/* -DestinationPath "dist/Axplorer-1.0.0-win-x64.zip" -CompressionLevel Optimal -Force
-          Copy-Item "dist/Axplorer-1.0.0-win-x64.zip" "dist/Axplorer-$ver-win-x64.zip" -Force
+          if ($ver -ne "1.0.0") {
+            Copy-Item "dist/Axplorer-1.0.0-win-x64.zip" "dist/Axplorer-$ver-win-x64.zip" -Force
+          }
 
       - name: Build Standalone Windows Setup Installer
         shell: pwsh

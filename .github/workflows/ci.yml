@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Axplorer
+        uses: actions/checkout@v4
+
+      - name: Checkout Axil Compiler (Stage 8)
+        uses: actions/checkout@v4
+        with:
+          repository: irealashu/Axil
+          path: _axil_compiler
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compile Axil Stage 8 Win64 DLL
+        shell: pwsh
+        run: |
+          python _axil_compiler/axil-lang/src/axilc.py engine/axplorer_engine_dll.axil --target windows-x86_64-dll -O2 -o engine/axplorer_engine.dll
+          Get-Item engine/axplorer_engine.dll | Select-Object Name, Length
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build Axplorer (Release x64)
+        shell: pwsh
+        run: |
+          dotnet build src/Axplorer.App/Axplorer.App.csproj -c Release -p:Platform=x64

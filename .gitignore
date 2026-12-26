@@ -1,0 +1,18 @@
+# .NET / WinUI 3 build outputs
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+*.pdb
+*.cache
+*.log
+
+# Compiled temporary executables (keep engine/axplorer_engine.dll tracked for zero-setup builds)
+engine/axplorer_engine.exe
+engine/axplorer_engine_o0.exe
+
+# Local agent harness artifacts
+.sim/
+.agent/

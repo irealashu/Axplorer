@@ -1,0 +1,573 @@
+# ============================================================================
+# Axplorer In-Process Native Win64 DLL Engine (axplorer_engine_dll.axil)
+# Compiled with Axil Stage 8 (--target windows-x86_64-dll -O2)
+#
+# Loaded in-process by C# WinUI 3 via [DllImport("engine\\axplorer_engine.dll")]
+# (~2 ns call overhead, zero child processes, zero pipes, 100% thread-safe).
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# Export 1: axil_hash_fnv1a(buf_ptr, byte_len, seed) -> u64 hash
+# ----------------------------------------------------------------------------
+::axil_hash_fnv1a(buf_ptr, byte_len, seed) [
+  seed > h
+  1099511628211 > prime
+  buf_ptr > p
+  buf_ptr | + byte_len > end_p
+  p | @ [ < end_p :
+    p | [1 > b
+    h | ^ b | * prime > h
+    p | + 1 > p
+    p
+  ]
+  h
+]
+
+# ----------------------------------------------------------------------------
+# Export 2: axil_list_nt(path_u16, nt_buf, nt_buf_len, out_buf, out_cap) -> count
+# Direct 11-arg ntdll!NtQueryDirectoryFile bulk NTFS enumeration in pure Axil!
+# Output record in out_buf: [attr:u32][nameChars:u32][size:u64][mtime:u64][utf16le]
+# ----------------------------------------------------------------------------
+::axil_list_nt(path_u16, nt_buf, nt_buf_len, out_buf, out_cap) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "CreateFileW") > fn_create
+  301 | $$ (k32, "CloseHandle") > fn_close
+  300 | $$ ("ntdll.dll") > ntdll
+  301 | $$ (ntdll, "NtQueryDirectoryFile") > fn_ntq
+
+  302 | $$ (fn_create, path_u16, 1, 7, 0, 3, 0x02000000, 0) > hdir
+  0 > count
+  -1 > st
+  nt_buf > iosb
+  nt_buf | + 16 > kbuf
+  nt_buf_len | - 16 > klen
+  out_buf > op
+  out_buf | + out_cap | - 1024 > olimit
+
+  hdir | ? [ != -1 : {
+    302 | $$ (fn_ntq, hdir, 0, 0, 0, iosb, kbuf, klen, 1, 0, 0, 1) > st
+  } | 0 ]
+
+  st | @ [ == 0 :
+    kbuf > cur
+    1 > walking
+    walking | @ [ == 1 :
+      cur | [4 > next_off
+      cur | + 60 | [4 > name_bytes
+      name_bytes | >> 1 > char_len
+      cur | + 64 > name_ptr
+
+      0 > is_dot
+      name_ptr | [2 | ? [ == 46 : {
+        char_len | ? [ == 1 : { 1 > is_dot } | {
+          char_len | ? [ == 2 : {
+            name_ptr | + 2 | [2 | ? [ == 46 : { 1 > is_dot } | 0 ]
+          } | 0 ]
+        } ]
+      } | 0 ]
+
+      is_dot | ? [ == 0 : {
+        op | ? [ < olimit : {
+          cur | + 56 | [4 | ]4 op
+          op | + 4 > op4
+          char_len | ]4 op4
+          op | + 8 > op8
+          cur | + 40 | [8 | ]8 op8
+          op | + 16 > op16
+          cur | + 24 | [8 | ]8 op16
+          op | + 24 > op24
+          303 | $$ (op24, name_ptr, name_bytes)
+          op24 | + name_bytes > op
+          count | + 1 > count
+        } | 0 ]
+      } | 0 ]
+
+      next_off | ? [ == 0 : { 0 > walking } | { cur | + next_off > cur } ]
+      walking
+    ]
+    302 | $$ (fn_ntq, hdir, 0, 0, 0, iosb, kbuf, klen, 1, 0, 0, 0) > st
+    st
+  ]
+
+  hdir | ? [ != -1 : { 302 | $$ (fn_close, hdir) } | 0 ]
+  count
+]
+
+# ----------------------------------------------------------------------------
+# Export 3: axil_drives(out_buf, scratch_buf) -> drive_count
+# Output record (24 bytes each): [letter_ascii:u32][type:u32][free:u64][total:u64]
+# ----------------------------------------------------------------------------
+::axil_drives(out_buf, scratch_buf) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "GetLogicalDrives") > fn_get_drives
+  301 | $$ (k32, "GetDriveTypeA") > fn_drive_type
+  301 | $$ (k32, "GetDiskFreeSpaceExA") > fn_disk_space
+
+  302 | $$ (fn_get_drives) > mask
+  scratch_buf > dstr
+  scratch_buf | + 16 > p_free
+  scratch_buf | + 24 > p_total
+  scratch_buf | + 32 > p_tfree
+  out_buf > op
+  0 > cnt
+  0 > i
+  i | @ [ < 26 :
+    mask | >> i | & 1 | ? [ == 1 : {
+      65 | + i > ch
+      ch | ]1 dstr
+      dstr | + 1 > d1
+      58 | ]1 d1
+      dstr | + 2 > d2
+      92 | ]1 d2
+      dstr | + 3 > d3
+      0 | ]1 d3
+
+      302 | $$ (fn_drive_type, dstr) > dtype
+      0 | ]8 p_free
+      0 | ]8 p_total
+      0 | ]8 p_tfree
+      302 | $$ (fn_disk_space, dstr, p_free, p_total, p_tfree)
+
+      ch | ]4 op
+      op | + 4 > op4
+      dtype | ]4 op4
+      op | + 8 > op8
+      p_free | [8 | ]8 op8
+      op | + 16 > op16
+      p_total | [8 | ]8 op16
+      op | + 24 > op
+      cnt | + 1 > cnt
+    } | 0 ]
+    i | + 1 > i
+    i
+  ]
+  cnt
+]
+
+# Helper: join UTF-16LE dir + "\" + name -> dst
+::wjoin_path(dst, dir_p, name_p) [
+  dir_p > s1
+  dst > d
+  0 > lw
+  s1 | [2 > c1
+  c1 | @ [ != 0 :
+    c1 | ]2 d
+    c1 > lw
+    s1 | + 2 > s1
+    d | + 2 > d
+    s1 | [2 > c1
+    c1
+  ]
+  lw | ? [ != 92 : {
+    92 | ]2 d
+    d | + 2 > d
+  } | 0 ]
+  name_p > s2
+  s2 | [2 > c2
+  c2 | @ [ != 0 :
+    c2 | ]2 d
+    s2 | + 2 > s2
+    d | + 2 > d
+    s2 | [2 > c2
+    c2
+  ]
+  0 | ]2 d
+  dst
+]
+
+# ----------------------------------------------------------------------------
+# Export 4: axil_folder_stats(path_u16, scratch_buf, out_stats) -> 1
+# Direct 6-arg FindFirstFileExW (FindExInfoBasic=1, LARGE_FETCH=2) recursive BFS!
+# ----------------------------------------------------------------------------
+::axil_folder_stats(path_u16, scratch_buf, out_stats) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "FindFirstFileExW") > fn_ffex
+  301 | $$ (k32, "FindNextFileW") > fn_fnext
+  301 | $$ (k32, "FindClose") > fn_fclose
+
+  scratch_buf > fdata
+  scratch_buf | + 1024 > patw
+  scratch_buf | + 4096 > queue
+
+  path_u16 > sp
+  queue > dp
+  sp | [2 > w
+  w | @ [ != 0 :
+    w | ]2 dp
+    sp | + 2 > sp
+    dp | + 2 > dp
+    sp | [2 > w
+    w
+  ]
+  0 | ]2 dp
+
+  0 > head
+  1 > tail
+  0 > files
+  0 > dirs
+  0 > total_bytes
+
+  head | @ [ < tail :
+    head | * 1024 | + queue > cur_dir
+    head | + 1 > head
+
+    cur_dir > sp
+    patw > dp
+    0 > last_w
+    sp | [2 > w
+    w | @ [ != 0 :
+      w | ]2 dp
+      w > last_w
+      sp | + 2 > sp
+      dp | + 2 > dp
+      sp | [2 > w
+      w
+    ]
+    last_w | ? [ != 92 : {
+      92 | ]2 dp
+      dp | + 2 > dp
+    } | 0 ]
+    42 | ]2 dp
+    dp | + 2 > dp
+    0 | ]2 dp
+
+    302 | $$ (fn_ffex, patw, 1, fdata, 0, 0, 2) > hf
+    0 > ok
+    hf | ? [ != -1 : { 1 > ok } | 0 ]
+
+    ok | @ [ != 0 :
+      fdata | + 44 > nm
+      0 > is_dot
+      nm | [2 | ? [ == 46 : {
+        nm | + 2 | [2 > w1
+        w1 | ? [ == 0 : { 1 > is_dot } | {
+          w1 | ? [ == 46 : {
+            nm | + 4 | [2 | ? [ == 0 : { 1 > is_dot } | 0 ]
+          } | 0 ]
+        } ]
+      } | 0 ]
+
+      is_dot | ? [ == 0 : {
+        fdata | [4 > attr
+        attr | & 16 | ? [ != 0 : {
+          dirs | + 1 > dirs
+          attr | & 1024 | ? [ == 0 : {
+            tail | ? [ < 1000 : {
+              tail | * 1024 | + queue > dst
+              -> wjoin_path(dst, cur_dir, nm)
+              tail | + 1 > tail
+            } | 0 ]
+          } | 0 ]
+        } | {
+          files | + 1 > files
+          fdata | + 28 | [4 | << 32 > hi
+          fdata | + 32 | [4 | || hi | + total_bytes > total_bytes
+        } ]
+      } | 0 ]
+
+      302 | $$ (fn_fnext, hf, fdata) > ok
+      ok
+    ]
+
+    hf | ? [ != -1 : { 302 | $$ (fn_fclose, hf) } | 0 ]
+    head
+  ]
+
+  files | ]8 out_stats
+  out_stats | + 8 > os8
+  dirs | ]8 os8
+  out_stats | + 16 > os16
+  total_bytes | ]8 os16
+  1
+]
+
+# ----------------------------------------------------------------------------
+# Export 5 & 6: axil_mkdir_w(path_u16) & axil_move_w(src_u16, dst_u16)
+# ----------------------------------------------------------------------------
+::axil_mkdir_w(path_u16) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "CreateDirectoryW") > fn_mkdir
+  302 | $$ (fn_mkdir, path_u16, 0)
+]
+
+::axil_move_w(src_u16, dst_u16) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "MoveFileW") > fn_mv
+  302 | $$ (fn_mv, src_u16, dst_u16)
+]
+
+# ----------------------------------------------------------------------------
+# Export 7: axil_hash_file_w(path_u16, read_buf, out_info) -> 1 if ok, 0 if err
+# Pure Axil Stage 8 whole-file streaming 64-bit FNV-1a via CreateFileW + ReadFile!
+# read_buf: 1 MB scratch (first 8 bytes used as &bytesRead, +8..+1048575 as buffer)
+# out_info: 16 bytes [hash:u64, total_bytes:u64]
+# ----------------------------------------------------------------------------
+::axil_hash_file_w(path_u16, read_buf, out_info) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "CreateFileW") > fn_create
+  301 | $$ (k32, "ReadFile") > fn_read
+  301 | $$ (k32, "CloseHandle") > fn_close
+
+  302 | $$ (fn_create, path_u16, 0x80000000, 3, 0, 3, 0x08000000, 0) > hf
+  -3750763034362895579 > h
+  1099511628211 > prime
+  0 > total
+  read_buf > nread_ptr
+  read_buf | + 8 > data_buf
+  0 > go
+  0 > n
+  0 > ok_ret
+
+  hf | ? [ != -1 : {
+    0 | ]4 nread_ptr
+    302 | $$ (fn_read, hf, data_buf, 1048560, nread_ptr, 0) > rd_ok
+    nread_ptr | [4 > n
+    rd_ok | ? [ != 0 : { n | ? [ > 0 : { 1 > go } | 0 ] } | 0 ]
+  } | 0 ]
+
+  go | @ [ == 1 :
+    total | + n > total
+    data_buf > p
+    data_buf | + n > end_p
+    p | @ [ < end_p :
+      p | [1 > b
+      h | ^ b | * prime > h
+      p | + 1 > p
+      p
+    ]
+    0 | ]4 nread_ptr
+    302 | $$ (fn_read, hf, data_buf, 1048560, nread_ptr, 0) > rd_ok
+    nread_ptr | [4 > n
+    0 > go
+    rd_ok | ? [ != 0 : { n | ? [ > 0 : { 1 > go } | 0 ] } | 0 ]
+    go
+  ]
+
+  hf | ? [ != -1 : {
+    302 | $$ (fn_close, hf)
+    h | ]8 out_info
+    out_info | + 8 > o8
+    total | ]8 o8
+    1 > ok_ret
+  } | 0 ]
+  ok_ret
+]
+
+::axil_copy_file_w(src_u16, dst_u16, copy_buf) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "CreateFileW") > fn_create
+  301 | $$ (k32, "ReadFile") > fn_read
+  301 | $$ (k32, "WriteFile") > fn_write
+  301 | $$ (k32, "CloseHandle") > fn_close
+
+  302 | $$ (fn_create, src_u16, 0x80000000, 1, 0, 3, 0x08000000, 0) > hsrc
+  -1 > hdst
+  -1 > result
+  0 > total
+  copy_buf > nread_p
+  copy_buf | + 8 > nwrit_p
+  copy_buf | + 16 > data_p
+  0 > go
+  0 > n
+
+  hsrc | ? [ != -1 : {
+    302 | $$ (fn_create, dst_u16, 0x40000000, 0, 0, 1, 0x80, 0) > hdst
+  } | 0 ]
+
+  hdst | ? [ != -1 : {
+    0 | ]4 nread_p
+    302 | $$ (fn_read, hsrc, data_p, 1048544, nread_p, 0) > rd_ok
+    nread_p | [4 > n
+    rd_ok | ? [ != 0 : { n | ? [ > 0 : { 1 > go } | 0 ] } | 0 ]
+  } | 0 ]
+
+  go | @ [ == 1 :
+    0 | ]4 nwrit_p
+    302 | $$ (fn_write, hdst, data_p, n, nwrit_p, 0)
+    total | + n > total
+    0 | ]4 nread_p
+    302 | $$ (fn_read, hsrc, data_p, 1048544, nread_p, 0) > rd_ok
+    nread_p | [4 > n
+    0 > go
+    rd_ok | ? [ != 0 : { n | ? [ > 0 : { 1 > go } | 0 ] } | 0 ]
+    go
+  ]
+
+  hdst | ? [ != -1 : {
+    302 | $$ (fn_close, hdst)
+    total > result
+  } | 0 ]
+  hsrc | ? [ != -1 : { 302 | $$ (fn_close, hsrc) } | 0 ]
+  result
+]
+
+::wcontains_ci(hay_u16, ndl_u16) [
+  ndl_u16 | [2 > n0
+  0 > found
+  hay_u16 > hp
+  0 > hc
+  n0 | ? [ == 0 : { 1 > found } | { hp | [2 > hc } ]
+
+  hc | @ [ != 0 :
+    hp > hi
+    ndl_u16 > ni
+    1 > mgo
+    1 > ok
+    mgo | @ [ == 1 :
+      ni | [2 > nc
+      nc | ? [ == 0 : { 0 > mgo } | {
+        hi | [2 > hh
+        hh | ? [ == 0 : { 0 > ok | 0 > mgo } | {
+          hh | ? [ >= 65 : { hh | ? [ <= 90 : { hh | + 32 > hh } | 0 ] } | 0 ]
+          nc | ? [ >= 65 : { nc | ? [ <= 90 : { nc | + 32 > nc } | 0 ] } | 0 ]
+          hh | ? [ != nc : { 0 > ok | 0 > mgo } | {
+            hi | + 2 > hi
+            ni | + 2 > ni
+          } ]
+        } ]
+      } ]
+      mgo
+    ]
+    ok | ? [ == 1 : { 1 > found | 0 > hc } | { hp | + 2 > hp | hp | [2 > hc } ]
+    hc
+  ]
+  found
+]
+
+# Helper: UTF-16LE character length
+::wstrlen(p) [
+  0 > n
+  p > cur
+  cur | [2 > c
+  c | @ [ != 0 :
+    n | + 1 > n
+    cur | + 2 > cur
+    cur | [2 > c
+    c
+  ]
+  n
+]
+
+# ----------------------------------------------------------------------------
+# Export 9: axil_deep_search_w(root_u16, query_u16, scratch_buf, out_buf, out_cap) -> hits
+# Pure Axil Stage 8 recursive BFS search via 6-arg FindFirstFileExW (LARGE_FETCH)!
+# Output record in out_buf: [attr:u32][pathChars:u32][size:u64][mtime:u64][utf16le_fullpath]
+# ----------------------------------------------------------------------------
+::axil_deep_search_w(root_u16, query_u16, scratch_buf, out_buf, out_cap) [
+  300 | $$ ("kernel32.dll") > k32
+  301 | $$ (k32, "FindFirstFileExW") > fn_ffex
+  301 | $$ (k32, "FindNextFileW") > fn_fnext
+  301 | $$ (k32, "FindClose") > fn_fclose
+
+  scratch_buf > fdata
+  scratch_buf | + 1024 > patw
+  scratch_buf | + 2048 > fullw
+  scratch_buf | + 4096 > queue
+
+  # Copy root_u16 -> queue[0]
+  root_u16 > sp
+  queue > dp
+  sp | [2 > w
+  w | @ [ != 0 :
+    w | ]2 dp
+    sp | + 2 > sp
+    dp | + 2 > dp
+    sp | [2 > w
+    w
+  ]
+  0 | ]2 dp
+
+  0 > head
+  1 > tail
+  0 > hits
+  out_buf > op
+  out_buf | + out_cap | - 2048 > olimit
+
+  head | @ [ < tail :
+    head | * 1024 | + queue > cur_dir
+    head | + 1 > head
+
+    # Build "<cur_dir>\*" in patw
+    cur_dir > sp
+    patw > dp
+    0 > last_w
+    sp | [2 > w
+    w | @ [ != 0 :
+      w | ]2 dp
+      w > last_w
+      sp | + 2 > sp
+      dp | + 2 > dp
+      sp | [2 > w
+      w
+    ]
+    last_w | ? [ != 92 : {
+      92 | ]2 dp
+      dp | + 2 > dp
+    } | 0 ]
+    42 | ]2 dp
+    dp | + 2 > dp
+    0 | ]2 dp
+
+    302 | $$ (fn_ffex, patw, 1, fdata, 0, 0, 2) > hf
+    0 > ok
+    hf | ? [ != -1 : { 1 > ok } | 0 ]
+
+    ok | @ [ != 0 :
+      fdata | + 44 > nm
+      0 > is_dot
+      nm | [2 | ? [ == 46 : {
+        nm | + 2 | [2 > w1
+        w1 | ? [ == 0 : { 1 > is_dot } | {
+          w1 | ? [ == 46 : {
+            nm | + 4 | [2 | ? [ == 0 : { 1 > is_dot } | 0 ]
+          } | 0 ]
+        } ]
+      } | 0 ]
+
+      is_dot | ? [ == 0 : {
+        fdata | [4 > attr
+        -> wjoin_path(fullw, cur_dir, nm)
+
+        -> wcontains_ci(nm, query_u16) | ? [ == 1 : {
+          hits | ? [ < 2000 : {
+            op | ? [ < olimit : {
+              -> wstrlen(fullw) > plen
+              plen | << 1 > pbytes
+              attr | ]4 op
+              op | + 4 > op4
+              plen | ]4 op4
+              op | + 8 > op8
+              fdata | + 28 | [4 | << 32 > hi
+              fdata | + 32 | [4 | || hi | ]8 op8
+              op | + 16 > op16
+              fdata | + 20 | [8 | ]8 op16
+              op | + 24 > op24
+              303 | $$ (op24, fullw, pbytes)
+              op24 | + pbytes > op
+              hits | + 1 > hits
+            } | 0 ]
+          } | 0 ]
+        } | 0 ]
+
+        attr | & 16 | ? [ != 0 : {
+          attr | & 1024 | ? [ == 0 : {
+            tail | ? [ < 1000 : {
+              tail | * 1024 | + queue > dst
+              -> wjoin_path(dst, cur_dir, nm)
+              tail | + 1 > tail
+            } | 0 ]
+          } | 0 ]
+        } | 0 ]
+      } | 0 ]
+
+      hits | ? [ >= 2000 : { 0 > ok } | { 302 | $$ (fn_fnext, hf, fdata) > ok } ]
+      ok
+    ]
+
+    hf | ? [ != -1 : { 302 | $$ (fn_fclose, hf) } | 0 ]
+    hits | ? [ >= 2000 : { tail > head } | 0 ]
+    head
+  ]
+
+  hits
+]

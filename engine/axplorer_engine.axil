@@ -1,0 +1,986 @@
+# ============================================================================
+# Axplorer Turbo Native Engine (axplorer_engine.axil)
+# Zero-dependency Win64 PE32+ persistent daemon + CLI filesystem engine.
+# ============================================================================
+
+# ---- Static .bss Addresses (reused as constants via immediates/vars) ----
+0x500000 > OUT_BUF
+0x500000 > out_ptr
+0x600000 > FIND_DATAW
+0x600400 > PATH_W
+0x600800 > PATH_B
+0x600D40 > NAME_UTF8
+0x611000 > DIR_QUEUE
+
+# ---- Load kernel32.dll & Resolve Win32 APIs via Axil Win64 FFI ----
+300 | $$ ("kernel32.dll") > h_k32
+301 | $$ (h_k32, "FindFirstFileW") > fn_find_first_w
+301 | $$ (h_k32, "FindNextFileW") > fn_find_next_w
+301 | $$ (h_k32, "FindClose") > fn_find_close
+301 | $$ (h_k32, "GetLogicalDrives") > fn_get_drives
+301 | $$ (h_k32, "GetDriveTypeA") > fn_drive_type
+301 | $$ (h_k32, "GetDiskFreeSpaceExA") > fn_disk_space
+301 | $$ (h_k32, "CreateDirectoryA") > fn_mkdir
+301 | $$ (h_k32, "DeleteFileA") > fn_del
+301 | $$ (h_k32, "RemoveDirectoryA") > fn_rmdir
+301 | $$ (h_k32, "MoveFileA") > fn_mv
+301 | $$ (h_k32, "GetStdHandle") > fn_get_std_handle
+
+# Shared active args & scratch registers (total < 75 vars -> high GPR pinning!)
+0 > cur_arg2
+0 > cur_arg3
+0 > _t0
+0 > _t1
+0 > _t2
+0 > _t3
+0 > _t4
+0 > _t5
+0 > _p0
+0 > _p1
+0 > _p2
+0 > _p3
+0 > _q_head
+0 > _q_tail
+0 > _q_cur
+0 > _q_hf
+0 > _q_attr
+0 > _q_ok
+0 > _q_cnt
+0 > _q_dirs
+0 > _q_bytes
+
+# ============================================================================
+# Buffered Output Helpers (1 MB Zero-Alloc UTF-8 Stream Buffer)
+# ============================================================================
+::do_flush [
+  1 | $$ (1, OUT_BUF, _t0, 0)
+  OUT_BUF > out_ptr
+]
+
+::flush_out [
+  out_ptr | - OUT_BUF > _t0
+  _t0 | ? [ > 0 : -> do_flush | 0 ]
+]
+
+::emit_byte [
+  ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  out_ptr | ? [ >= 0x5F0000 : -> flush_out | 0 ]
+]
+
+::emit_eot [
+  4 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  10 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  -> flush_out
+]
+
+::emit_zero_char [
+  48 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+]
+
+::emit_cstr [
+  > _p0
+  _p0 | [1 > _t0
+  _t0 | @ [ != 0 :
+    _t0 | ]1 out_ptr
+    out_ptr | + 1 > out_ptr
+    _p0 | + 1 > _p0
+    _p0 | [1 > _t0
+    _t0
+  ]
+  out_ptr | ? [ >= 0x5F0000 : -> flush_out | 0 ]
+]
+
+::emit_u64_nz [
+  0x600D20 > _p0
+  0 > _t1
+  _t0 | @ [ != 0 :
+    _t0 | %+ 10 | + 48 > _t2
+    _p0 | - 1 > _p0
+    _t2 | ]1 _p0
+    _t1 | + 1 > _t1
+    _t0 | /+ 10 > _t0
+    _t0
+  ]
+  _t1 | @ [ > 0 :
+    _p0 | [1 | ]1 out_ptr
+    out_ptr | + 1 > out_ptr
+    _p0 | + 1 > _p0
+    _t1 | - 1 > _t1
+    _t1
+  ]
+]
+
+::emit_u64 [
+  > _t0
+  _t0 | ? [ == 0 : -> emit_zero_char | -> emit_u64_nz ]
+]
+
+# ============================================================================
+# Turbo Zero-Copy UTF-16LE -> OUT_BUF Encoder (Inlined ASCII Fast Path)
+# ============================================================================
+::u16_out_2 [
+  _t1 | >> 6 | || 0xC0 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  _t1 | & 0x3F | || 0x80 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+]
+
+::u16_out_3 [
+  _t1 | >> 12 | || 0xE0 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  _t1 | >> 6 | & 0x3F | || 0x80 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  _t1 | & 0x3F | || 0x80 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+]
+
+::u16_out_4 [
+  _p0 | + 2 | [1 > _t0
+  _p0 | + 3 | [1 | << 8 | || _t0 > _t2
+  _p0 | + 2 > _p0
+  _t1 | - 0xD800 | << 10 > _t3
+  _t2 | - 0xDC00 | + _t3 | + 0x10000 > _t3
+  _t3 | >> 18 | || 0xF0 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  _t3 | >> 12 | & 0x3F | || 0x80 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  _t3 | >> 6 | & 0x3F | || 0x80 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  _t3 | & 0x3F | || 0x80 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+]
+
+::u16_out_surr [
+  _t1 | ? [ <= 0xDBFF : -> u16_out_4 | -> u16_out_3 ]
+]
+
+::u16_out_34 [
+  _t1 | ? [ >= 0xD800 : -> u16_out_surr | -> u16_out_3 ]
+]
+
+::u16_out_nonascii [
+  _t1 | ? [ < 0x800 : -> u16_out_2 | -> u16_out_34 ]
+]
+
+::u16_out_ascii [
+  _t1 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+]
+
+::emit_utf16_direct [
+  > _p0
+  _p0 | [1 > _t0
+  _p0 | + 1 | [1 | << 8 | || _t0 > _t1
+  _t1 | @ [ != 0 :
+    _t1 | ? [ < 0x80 : -> u16_out_ascii | -> u16_out_nonascii ]
+    _p0 | + 2 > _p0
+    _p0 | [1 > _t0
+    _p0 | + 1 | [1 | << 8 | || _t0 > _t1
+    _t1
+  ]
+]
+
+# UTF-16LE -> NAME_UTF8 buffer (for search/stats path joining)
+::u8_put [
+  ]1 _p1
+  _p1 | + 1 > _p1
+]
+
+::u16_b_1 [
+  _t1 | ]1 _p1
+  _p1 | + 1 > _p1
+]
+
+::u16_b_2 [
+  _t1 | >> 6 | || 0xC0 | -> u8_put
+  _t1 | & 0x3F | || 0x80 | -> u8_put
+]
+
+::u16_b_3 [
+  _t1 | >> 12 | || 0xE0 | -> u8_put
+  _t1 | >> 6 | & 0x3F | || 0x80 | -> u8_put
+  _t1 | & 0x3F | || 0x80 | -> u8_put
+]
+
+::u16_b_4 [
+  _p0 | + 2 | [1 > _t0
+  _p0 | + 3 | [1 | << 8 | || _t0 > _t2
+  _p0 | + 2 > _p0
+  _t1 | - 0xD800 | << 10 > _t3
+  _t2 | - 0xDC00 | + _t3 | + 0x10000 > _t3
+  _t3 | >> 18 | || 0xF0 | -> u8_put
+  _t3 | >> 12 | & 0x3F | || 0x80 | -> u8_put
+  _t3 | >> 6 | & 0x3F | || 0x80 | -> u8_put
+  _t3 | & 0x3F | || 0x80 | -> u8_put
+]
+
+::u16_b_surr [
+  _t1 | ? [ <= 0xDBFF : -> u16_b_4 | -> u16_b_3 ]
+]
+
+::u16_b_34 [
+  _t1 | ? [ >= 0xD800 : -> u16_b_surr | -> u16_b_3 ]
+]
+
+::u16_b_non [
+  _t1 | ? [ < 0x800 : -> u16_b_2 | -> u16_b_34 ]
+]
+
+::utf16_to_utf8 [
+  > _p0
+  NAME_UTF8 > _p1
+  _p0 | [1 > _t0
+  _p0 | + 1 | [1 | << 8 | || _t0 > _t1
+  _t1 | @ [ != 0 :
+    _t1 | ? [ < 0x80 : -> u16_b_1 | -> u16_b_non ]
+    _p0 | + 2 > _p0
+    _p0 | [1 > _t0
+    _p0 | + 1 | [1 | << 8 | || _t0 > _t1
+    _t1
+  ]
+  0 | ]1 _p1
+  NAME_UTF8
+]
+
+# Fast UTF-16LE dot-entry check (".\0" or "..\0")
+::dw_chk_w2 [
+  _p0 | + 4 | [1 | ? [ == 0 : 1 > _t1 | 0 ]
+]
+
+::dw_chk_w1 [
+  _p0 | + 2 | [1 > _t2
+  _t2 | ? [ == 0 : 1 > _t1 | 0 ]
+  _t2 | ? [ == 46 : -> dw_chk_w2 | 0 ]
+]
+
+::is_dot_w [
+  > _p0
+  0 > _t1
+  _p0 | [1 | ? [ == 46 : -> dw_chk_w1 | 0 ]
+  _t1
+]
+
+# Convert UTF-8 string at ACC -> UTF-16LE wildcard "<dir>\*" in PATH_W
+::w_put16 [
+  > _t4
+  _t4 | & 0xFF | ]1 _p1
+  _p1 | + 1 > _p1
+  _t4 | >> 8 | & 0xFF | ]1 _p1
+  _p1 | + 1 > _p1
+]
+
+::w_dec1 [
+  _t0 | ]1 _p1
+  _p1 | + 1 > _p1
+  0 | ]1 _p1
+  _p1 | + 1 > _p1
+  _t0 > _t5
+  _p0 | + 1 > _p0
+]
+
+::w_dec2 [
+  _p0 | + 1 | [1 | & 0x3F > _t1
+  _t0 | & 0x1F | << 6 | || _t1 | -> w_put16
+  0 > _t5
+  _p0 | + 2 > _p0
+]
+
+::w_dec3 [
+  _p0 | + 1 | [1 | & 0x3F | << 6 > _t1
+  _p0 | + 2 | [1 | & 0x3F > _t2
+  _t0 | & 0x0F | << 12 | || _t1 | || _t2 | -> w_put16
+  0 > _t5
+  _p0 | + 3 > _p0
+]
+
+::w_dec4 [
+  _p0 | + 1 | [1 | & 0x3F | << 12 > _t1
+  _p0 | + 2 | [1 | & 0x3F | << 6 > _t2
+  _p0 | + 3 | [1 | & 0x3F > _t3
+  _t0 | & 0x07 | << 18 | || _t1 | || _t2 | || _t3 | - 0x10000 > _t4
+  _t4 | >> 10 | + 0xD800 | -> w_put16
+  _t4 | & 0x3FF | + 0xDC00 | -> w_put16
+  0 > _t5
+  _p0 | + 4 > _p0
+]
+
+::w_chk_34 [
+  _t0 | ? [ < 0xF0 : -> w_dec3 | -> w_dec4 ]
+]
+
+::w_chk_23 [
+  _t0 | ? [ < 0xE0 : -> w_dec2 | -> w_chk_34 ]
+]
+
+::w_add_slash [
+  92 | -> w_put16
+]
+
+::w_chk_fwd [
+  _t5 | ? [ == 47 : 0 | -> w_add_slash ]
+]
+
+::w_chk_slash [
+  _t5 | ? [ == 92 : 0 | -> w_chk_fwd ]
+]
+
+::build_wildcard_w [
+  > _p0
+  PATH_W > _p1
+  0 > _t5
+  _p0 | [1 > _t0
+  _t0 | @ [ != 0 :
+    _t0 | ? [ < 0x80 : -> w_dec1 | -> w_chk_23 ]
+    _p0 | [1 > _t0
+    _t0
+  ]
+  _p1 | ? [ > PATH_W : -> w_chk_slash | 0 ]
+  42 | -> w_put16
+  0 | -> w_put16
+  PATH_W
+]
+
+# ============================================================================
+# UTF-8 Path & Substring Helpers
+# ============================================================================
+::strcpy_end [
+  > _p1
+  _p0 | [1 > _t0
+  _t0 | @ [ != 0 :
+    _t0 | ]1 _p1
+    _p0 | + 1 > _p0
+    _p1 | + 1 > _p1
+    _p0 | [1 > _t0
+    _t0
+  ]
+  0 | ]1 _p1
+  _p1
+]
+
+::jp_add_slash [
+  92 | ]1 _p2
+  _p2 | + 1 > _p2
+]
+
+::jp_chk_slash [
+  _p2 | - 1 | [1 | ? [ == 92 : 0 | -> jp_add_slash ]
+]
+
+# join_path: dir in _p3, dst in _p2_dst (_t5), name in ACC
+::join_path [
+  > _t4
+  _p3 > _p0
+  _t5 | -> strcpy_end > _p2
+  _p2 | ? [ > _t5 : -> jp_chk_slash | 0 ]
+  _t4 > _p0
+  _p2 | -> strcpy_end
+  _t5
+]
+
+::tl_add32 [
+  _t3 | + 32 > _t3
+]
+
+::tl_chk_hi [
+  _t3 | ? [ <= 90 : -> tl_add32 | 0 ]
+]
+
+::to_lower [
+  > _t3
+  _t3 | ? [ >= 65 : -> tl_chk_hi | 0 ]
+  _t3
+]
+
+0 > _ci_hay
+0 > _ci_ndl
+::ci_fail [
+  0 > _t1
+  0 > _t0
+]
+
+::ci_adv [
+  _p1 | + 1 > _p1
+  _p2 | + 1 > _p2
+  1 > _t0
+]
+
+::ci_cmp_ch [
+  _t2 | -> to_lower > _t4
+  _t5 | -> to_lower > _t3
+  _t4 | ? [ != _t3 : -> ci_fail | -> ci_adv ]
+]
+
+::ci_chk_hh [
+  _p1 | [1 > _t2
+  _t2 | ? [ == 0 : -> ci_fail | -> ci_cmp_ch ]
+]
+
+::ci_stop_mgo [
+  0 > _t0
+]
+
+::ci_hit [
+  1 > _t4
+  0 > _t5
+]
+
+::ci_next_h [
+  _p0 | + 1 > _p0
+  _p0 | [1 > _t5
+]
+
+0 > _ci_res
+::ci_set_hit [
+  1 > _ci_res
+  0 > _t5
+]
+
+::contains_ci_scan [
+  0 > _ci_res
+  _ci_hay > _p0
+  _p0 | [1 > _t5
+  _t5 | @ [ != 0 :
+    _p0 > _p1
+    _ci_ndl > _p2
+    1 > _t0
+    1 > _t1
+    _t0 | @ [ > 0 :
+      _p2 | [1 > _t5
+      _t5 | ? [ == 0 : -> ci_stop_mgo | -> ci_chk_hh ]
+      _t0
+    ]
+    _t1 | ? [ == 1 : -> ci_set_hit | -> ci_next_h ]
+    _t5
+  ]
+  _ci_res
+]
+
+::contains_ci [
+  > _ci_ndl
+  _ci_ndl | [1 | ? [ == 0 : 1 | -> contains_ci_scan ]
+]
+
+# ============================================================================
+# Command: list <dir>  (Turbo Zero-Copy UTF-16W -> OUT_BUF)
+# ============================================================================
+::ls_emit_entry [
+  FIND_DATAW | [4 | -> emit_u64
+  9 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  FIND_DATAW | + 28 | [4 | << 32 > _t4
+  FIND_DATAW | + 32 | [4 | || _t4 | -> emit_u64
+  9 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  FIND_DATAW | + 20 | [4 | -> emit_u64
+  9 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  FIND_DATAW | + 24 | [4 | -> emit_u64
+  9 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  FIND_DATAW | + 44 | -> emit_utf16_direct
+  10 | ]1 out_ptr
+  out_ptr | + 1 > out_ptr
+  out_ptr | ? [ >= 0x5F0000 : -> flush_out | 0 ]
+]
+
+::cmd_list_loop [
+  1 > _q_ok
+  _q_ok | @ [ != 0 :
+    FIND_DATAW | + 44 | -> is_dot_w | ? [ == 0 : -> ls_emit_entry | 0 ]
+    302 | $$ (fn_find_next_w, _q_hf, FIND_DATAW, 0, 0) > _q_ok
+    _q_ok
+  ]
+  302 | $$ (fn_find_close, _q_hf, 0, 0, 0)
+]
+
+::cmd_list [
+  cur_arg2 | -> build_wildcard_w
+  302 | $$ (fn_find_first_w, PATH_W, FIND_DATAW, 0, 0) > _q_hf
+  _q_hf | ? [ != -1 : -> cmd_list_loop | 0 ]
+]
+
+# ============================================================================
+# Command: B <dir>  (TURBO ZERO-DIVISION BINARY STREAM!)
+# Record format: [attr:u32][nameLen:u32][size:u64][mtime:u64][name_utf8]
+# End sentinel:  [0xFFFFFFFF:u32][0:u32] (8 bytes)
+# ============================================================================
+::lsb_emit_entry [
+  # Ensure at least 1024 bytes room in OUT_BUF before writing record
+  out_ptr | ? [ >= 0x5F0000 : -> flush_out | 0 ]
+  # [0..3] dwFileAttributes
+  FIND_DATAW | [4 | ]4 out_ptr
+  # Save pointer to nameLen slot at out_ptr + 4 in _p2
+  out_ptr | + 4 > _p2
+  # [8..15] FileSize = (hi << 32) | lo
+  out_ptr | + 8 > _p3
+  FIND_DATAW | + 28 | [4 | << 32 > _t4
+  FIND_DATAW | + 32 | [4 | || _t4 | ]8 _p3
+  # [16..23] ftLastWriteTime (single 8-byte copy!)
+  out_ptr | + 16 > _p3
+  FIND_DATAW | + 20 | [8 | ]8 _p3
+  # Advance out_ptr to +24 (name start), save in _p3
+  out_ptr | + 24 > out_ptr
+  out_ptr > _p3
+  # Stream UTF-16LE filename straight into OUT_BUF as UTF-8
+  FIND_DATAW | + 44 | -> emit_utf16_direct
+  # Write nameByteLen = out_ptr - _p3 into [_p2]
+  out_ptr | - _p3 | ]4 _p2
+]
+
+::cmd_list_bin_loop [
+  1 > _q_ok
+  _q_ok | @ [ != 0 :
+    FIND_DATAW | + 44 | -> is_dot_w | ? [ == 0 : -> lsb_emit_entry | 0 ]
+    302 | $$ (fn_find_next_w, _q_hf, FIND_DATAW, 0, 0) > _q_ok
+    _q_ok
+  ]
+  302 | $$ (fn_find_close, _q_hf, 0, 0, 0)
+]
+
+::cmd_list_bin [
+  cur_arg2 | -> build_wildcard_w
+  302 | $$ (fn_find_first_w, PATH_W, FIND_DATAW, 0, 0) > _q_hf
+  _q_hf | ? [ != -1 : -> cmd_list_bin_loop | 0 ]
+  out_ptr | ? [ >= 0x5F0000 : -> flush_out | 0 ]
+  0xFFFFFFFF | ]4 out_ptr
+  out_ptr | + 4 > out_ptr
+  0 | ]4 out_ptr
+  out_ptr | + 4 > out_ptr
+  -> flush_out
+]
+
+# ============================================================================
+# Command: drives
+# ============================================================================
+::dr_emit_one [
+  65 | + _q_cnt > _t0
+  _t0 | ]1 0x600C20
+  58 | ]1 0x600C21
+  92 | ]1 0x600C22
+  0 | ]1 0x600C23
+
+  302 | $$ (fn_drive_type, 0x600C20, 0, 0, 0) > _q_attr
+  0 | ]8 0x600C00
+  0 | ]8 0x600C08
+  0 | ]8 0x600C10
+  302 | $$ (fn_disk_space, 0x600C20, 0x600C00, 0x600C08, 0x600C10)
+
+  _t0 | -> emit_byte
+  58 | -> emit_byte
+  92 | -> emit_byte
+  9 | -> emit_byte
+  _q_attr | -> emit_u64
+  9 | -> emit_byte
+  0x600C00 | [8 | -> emit_u64
+  9 | -> emit_byte
+  0x600C08 | [8 | -> emit_u64
+  10 | -> emit_byte
+]
+
+::cmd_drives [
+  302 | $$ (fn_get_drives, 0, 0, 0, 0) > _q_bytes
+  0 > _q_cnt
+  _q_cnt | @ [ < 26 :
+    _q_bytes | >> _q_cnt | & 1 | ? [ == 1 : -> dr_emit_one | 0 ]
+    _q_cnt | + 1 > _q_cnt
+    _q_cnt
+  ]
+]
+
+# ============================================================================
+# Command: search <dir> <query>
+# ============================================================================
+::sq_emit_hit [
+  _q_attr | -> emit_u64
+  9 | -> emit_byte
+  FIND_DATAW | + 28 | [4 | << 32 > _t4
+  FIND_DATAW | + 32 | [4 | || _t4 | -> emit_u64
+  9 | -> emit_byte
+  PATH_B | -> emit_cstr
+  10 | -> emit_byte
+  _q_cnt | + 1 > _q_cnt
+]
+
+::sq_chk_hit_cap [
+  _q_cnt | ? [ < 2000 : -> sq_emit_hit | 0 ]
+]
+
+::sq_enq_do [
+  _q_tail | * 512 | + DIR_QUEUE > _t4
+  PATH_B > _p0
+  _t4 | -> strcpy_end
+  _q_tail | + 1 > _q_tail
+]
+
+::sq_enq_cap [
+  _q_tail | ? [ < 1024 : -> sq_enq_do | 0 ]
+]
+
+::sq_enq_norep [
+  _q_attr | & 1024 | ? [ == 0 : -> sq_enq_cap | 0 ]
+]
+
+::sq_process_entry [
+  FIND_DATAW | + 44 | -> utf16_to_utf8 > _q_dirs
+  FIND_DATAW | [4 > _q_attr
+  _q_cur > _p3
+  PATH_B > _t5
+  _q_dirs | -> join_path
+
+  _q_dirs > _ci_hay
+  cur_arg3 | -> contains_ci | ? [ == 1 : -> sq_chk_hit_cap | 0 ]
+
+  _q_attr | & 16 | ? [ != 0 : -> sq_enq_norep | 0 ]
+]
+
+::sq_stop_ok [
+  0 > _q_ok
+]
+
+::sq_next_file [
+  302 | $$ (fn_find_next_w, _q_hf, FIND_DATAW, 0, 0) > _q_ok
+]
+
+::cmd_search_dir [
+  1 > _q_ok
+  _q_ok | @ [ != 0 :
+    FIND_DATAW | + 44 | -> is_dot_w | ? [ == 0 : -> sq_process_entry | 0 ]
+    _q_cnt | ? [ >= 2000 : -> sq_stop_ok | -> sq_next_file ]
+    _q_ok
+  ]
+  302 | $$ (fn_find_close, _q_hf, 0, 0, 0)
+]
+
+::sq_finish_outer [
+  _q_tail > _q_head
+]
+
+::cmd_search [
+  0 > _q_head
+  1 > _q_tail
+  0 > _q_cnt
+  cur_arg2 > _p0
+  DIR_QUEUE | -> strcpy_end
+
+  _q_head | @ [ < _q_tail :
+    _q_head | * 512 | + DIR_QUEUE > _q_cur
+    _q_head | + 1 > _q_head
+    _q_cur | -> build_wildcard_w
+    302 | $$ (fn_find_first_w, PATH_W, FIND_DATAW, 0, 0) > _q_hf
+    _q_hf | ? [ != -1 : -> cmd_search_dir | 0 ]
+    _q_cnt | ? [ >= 2000 : -> sq_finish_outer | 0 ]
+    _q_head
+  ]
+]
+
+# ============================================================================
+# Command: stats <dir>
+# ============================================================================
+::st_enq_do [
+  FIND_DATAW | + 44 | -> utf16_to_utf8 > _t3
+  _q_cur > _p3
+  _q_tail | * 512 | + DIR_QUEUE > _t5
+  _t3 | -> join_path
+  _q_tail | + 1 > _q_tail
+]
+
+::st_enq_cap [
+  _q_tail | ? [ < 1024 : -> st_enq_do | 0 ]
+]
+
+::st_handle_dir [
+  _q_dirs | + 1 > _q_dirs
+  _q_attr | & 1024 | ? [ == 0 : -> st_enq_cap | 0 ]
+]
+
+::st_handle_file [
+  _q_cnt | + 1 > _q_cnt
+  FIND_DATAW | + 28 | [4 | << 32 > _t4
+  FIND_DATAW | + 32 | [4 | || _t4 | + _q_bytes > _q_bytes
+]
+
+::st_process_entry [
+  FIND_DATAW | [4 > _q_attr
+  _q_attr | & 16 | ? [ != 0 : -> st_handle_dir | -> st_handle_file ]
+]
+
+::cmd_stats_dir [
+  1 > _q_ok
+  _q_ok | @ [ != 0 :
+    FIND_DATAW | + 44 | -> is_dot_w | ? [ == 0 : -> st_process_entry | 0 ]
+    302 | $$ (fn_find_next_w, _q_hf, FIND_DATAW, 0, 0) > _q_ok
+    _q_ok
+  ]
+  302 | $$ (fn_find_close, _q_hf, 0, 0, 0)
+]
+
+::cmd_stats [
+  0 > _q_head
+  1 > _q_tail
+  0 > _q_cnt
+  0 > _q_dirs
+  0 > _q_bytes
+  cur_arg2 > _p0
+  DIR_QUEUE | -> strcpy_end
+
+  _q_head | @ [ < _q_tail :
+    _q_head | * 512 | + DIR_QUEUE > _q_cur
+    _q_head | + 1 > _q_head
+    _q_cur | -> build_wildcard_w
+    302 | $$ (fn_find_first_w, PATH_W, FIND_DATAW, 0, 0) > _q_hf
+    _q_hf | ? [ != -1 : -> cmd_stats_dir | 0 ]
+    _q_head
+  ]
+
+  _q_cnt | -> emit_u64
+  9 | -> emit_byte
+  _q_dirs | -> emit_u64
+  9 | -> emit_byte
+  _q_bytes | -> emit_u64
+  10 | -> emit_byte
+]
+
+# ============================================================================
+# Command: hash / mkdir / del / rmdir / mv
+# ============================================================================
+::emit_err_line [
+  69 | -> emit_byte
+  82 | -> emit_byte
+  82 | -> emit_byte
+  10 | -> emit_byte
+]
+
+::emit_ok_line [
+  79 | -> emit_byte
+  75 | -> emit_byte
+  10 | -> emit_byte
+]
+
+::cmd_hash_run [
+  -3750763034362895579 > _q_bytes
+  1099511628211 > _q_dirs
+  0 > _q_cnt
+  0 | $$ (_q_hf, 0x601000, 65536, 0) > _t0
+  _t0 | @ [ > 0 :
+    _q_cnt | + _t0 > _q_cnt
+    0x601000 > _p0
+    0x601000 | + _t0 > _p1
+    _p0 | @ [ < _p1 :
+      _p0 | [1 > _t1
+      _q_bytes | ^ _t1 | * _q_dirs > _q_bytes
+      _p0 | + 1 > _p0
+      _p0
+    ]
+    0 | $$ (_q_hf, 0x601000, 65536, 0) > _t0
+    _t0
+  ]
+  3 | $$ (_q_hf, 0, 0, 0)
+  _q_bytes | -> emit_u64
+  9 | -> emit_byte
+  _q_cnt | -> emit_u64
+  10 | -> emit_byte
+]
+
+::cmd_hash [
+  257 | $$ (-100, cur_arg2, 0, 0) > _q_hf
+  _q_hf | ? [ < 0 : -> emit_err_line | -> cmd_hash_run ]
+]
+
+::cmd_mkdir [
+  302 | $$ (fn_mkdir, cur_arg2, 0, 0, 0) | ? [ != 0 : -> emit_ok_line | -> emit_err_line ]
+]
+
+::cmd_del [
+  302 | $$ (fn_del, cur_arg2, 0, 0, 0) | ? [ != 0 : -> emit_ok_line | -> emit_err_line ]
+]
+
+::cmd_rmdir [
+  302 | $$ (fn_rmdir, cur_arg2, 0, 0, 0) | ? [ != 0 : -> emit_ok_line | -> emit_err_line ]
+]
+
+::cmd_mv [
+  302 | $$ (fn_mv, cur_arg2, cur_arg3, 0, 0) | ? [ != 0 : -> emit_ok_line | -> emit_err_line ]
+]
+
+# ============================================================================
+# Persistent Stdin/Stdout Pipe Daemon Mode (`axplorer_engine.exe daemon`)
+# ============================================================================
+0 > h_stdin
+0 > _dm_run
+0 > _dm_pos
+0 > _dm_end
+
+::dm_refill [
+  0 | $$ (h_stdin, 0x692000, 4096, 0) > _dm_end
+  0 > _dm_pos
+]
+
+::dm_stop_eof [
+  0 > _dm_run
+  1 > _t0
+]
+
+::dm_end_line [
+  1 > _t0
+]
+
+::dm_store_ch [
+  _t1 | ]1 _p0
+  _p0 | + 1 > _p0
+]
+
+::dm_chk_cr [
+  _t1 | ? [ == 13 : 0 | -> dm_store_ch ]
+]
+
+::dm_handle_ch [
+  _t1 | ? [ == 10 : -> dm_end_line | -> dm_chk_cr ]
+]
+
+::dm_take_byte [
+  0x692000 | + _dm_pos | [1 > _t1
+  _dm_pos | + 1 > _dm_pos
+  -> dm_handle_ch
+]
+
+::dm_read_line [
+  0x691000 > _p0
+  0 > _t0
+  _t0 | @ [ == 0 :
+    _dm_pos | ? [ >= _dm_end : -> dm_refill | 0 ]
+    _dm_end | ? [ <= 0 : -> dm_stop_eof | -> dm_take_byte ]
+    _t0
+  ]
+  0 | ]1 _p0
+]
+
+::dm_split2 [
+  0 | ]1 _p0
+  _p0 | + 1 > cur_arg3
+]
+
+::dm_split1 [
+  0 | ]1 _p0
+  _p0 | + 1 > cur_arg2
+]
+
+::dm_chk_tab2 [
+  cur_arg3 | ? [ == 0 : -> dm_split2 | 0 ]
+]
+
+::dm_chk_tab [
+  cur_arg2 | ? [ == 0 : -> dm_split1 | -> dm_chk_tab2 ]
+]
+
+::dm_parse_line [
+  0 > cur_arg2
+  0 > cur_arg3
+  0x691000 > _p0
+  _p0 | [1 > _t0
+  _t0 | @ [ != 0 :
+    _t0 | ? [ == 9 : -> dm_chk_tab | 0 ]
+    _p0 | + 1 > _p0
+    _p0 | [1 > _t0
+    _t0
+  ]
+]
+
+::dm_quit [
+  0 > _dm_run
+]
+
+::dm_maybe_eot [
+  _dm_run | ? [ == 1 : -> emit_eot | 0 ]
+]
+
+0 > _dm_cmd
+::dm_dispatch [
+  -> dm_parse_line
+  0x691000 | [1 > _dm_cmd
+  _dm_cmd | ? [ == 66 : -> cmd_list_bin | 0 ]
+  _dm_cmd | ? [ == 76 : -> cmd_list | 0 ]
+  _dm_cmd | ? [ == 68 : -> cmd_drives | 0 ]
+  _dm_cmd | ? [ == 83 : -> cmd_search | 0 ]
+  _dm_cmd | ? [ == 84 : -> cmd_stats | 0 ]
+  _dm_cmd | ? [ == 72 : -> cmd_hash | 0 ]
+  _dm_cmd | ? [ == 77 : -> cmd_mkdir | 0 ]
+  _dm_cmd | ? [ == 86 : -> cmd_mv | 0 ]
+  _dm_cmd | ? [ == 81 : -> dm_quit | 0 ]
+  _dm_cmd | ? [ != 66 : -> dm_maybe_eot | 0 ]
+]
+
+::cmd_daemon [
+  302 | $$ (fn_get_std_handle, -10, 0, 0, 0) > h_stdin
+  0 > _dm_pos
+  0 > _dm_end
+  1 > _dm_run
+  _dm_run | @ [ == 1 :
+    -> dm_read_line
+    _dm_run | ? [ == 1 : -> dm_dispatch | 0 ]
+    _dm_run
+  ]
+  0 | !!
+]
+
+# ============================================================================
+# CLI Entrypoint Dispatcher
+# ============================================================================
+::print_banner [
+  "Axplorer Turbo Engine (Axil v3.0 Win64)\n" | $
+  0 | !!
+]
+
+::exit_zero [
+  -> flush_out
+  0 | !!
+]
+
+argc | ? [ < 2 : -> print_banner | 0 ]
+
+arg2 > cur_arg2
+arg3 > cur_arg3
+arg1 | [1 > _t0
+arg1 | + 1 | [1 > _t1
+
+::disp_d_rest [
+  _t1 | ? [ == 114 : -> cmd_drives | -> cmd_del ]
+  -> flush_out
+  0 | !!
+]
+
+::disp_d_sub [
+  _t1 | ? [ == 97 : -> cmd_daemon | -> disp_d_rest ]
+]
+
+::disp_s [
+  _t1 | ? [ == 101 : -> cmd_search | -> cmd_stats ]
+  -> flush_out
+  0 | !!
+]
+
+::disp_m [
+  _t1 | ? [ == 107 : -> cmd_mkdir | -> cmd_mv ]
+  -> flush_out
+  0 | !!
+]
+
+_t0 | ? [ == 108 : -> cmd_list | 0 ]
+_t0 | ? [ == 108 : -> exit_zero | 0 ]
+
+_t0 | ? [ == 100 : -> disp_d_sub | 0 ]
+_t0 | ? [ == 115 : -> disp_s | 0 ]
+
+_t0 | ? [ == 104 : -> cmd_hash | 0 ]
+_t0 | ? [ == 104 : -> exit_zero | 0 ]
+
+_t0 | ? [ == 109 : -> disp_m | 0 ]
+
+_t0 | ? [ == 114 : -> cmd_rmdir | 0 ]
+_t0 | ? [ == 114 : -> exit_zero | 0 ]
+
+"UNKNOWN_CMD\n" | $
+1 | !!
